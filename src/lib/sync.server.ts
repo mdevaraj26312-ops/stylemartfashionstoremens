@@ -43,7 +43,7 @@ type AdminDb = SupabaseClient;
 
 export async function runSync(
   sourceSlug?: string,
-): Promise<{ ran: string[]; results: SyncSourceResult[] }> {
+): Promise<{ ran: string[]; results: SyncSourceResult[]; summary: SyncSummary }> {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const db = supabaseAdmin as AdminDb;
   const { data: sources, error } = await db

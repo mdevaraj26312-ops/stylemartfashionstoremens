@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Product, CategorySlug, Store } from "./catalog";
+import { prepareProductImport, productImportSchema } from "./product-import";
 
 type ProductRow = Database["public"]["Tables"]["products"]["Row"];
 
@@ -163,41 +164,13 @@ async function assertAdmin(ctx: { supabase: Awaited<ReturnType<typeof publicClie
   if (error || !data) throw new Error("Forbidden");
 }
 
-const PLACEHOLDER_IMAGE =
-  "https://images.unsplash.com/photo-1445205170230-053b83016050?auto=format&fit=crop&w=900&q=70";
-
-const productInput = z.object({
-  slug: z.string().min(1).max(120),
-  title: z.string().min(1).max(200),
-  brand: z
-    .string()
-    .max(100)
-    .optional()
-    .transform((v) => (v && v.trim() ? v.trim() : "Generic")),
-  category: z.enum(["men", "footwear", "bags", "watches", "jewellery", "accessories"]),
-  source: z.enum(["Amazon", "Flipkart", "Meesho", "Myntra", "Ajio", "Other"]).default("Other"),
-  price: z.number().min(0),
-  original_price: z.number().min(0),
-  image_url: z
-    .string()
-    .optional()
-    .transform((v) => (v && v.trim() ? v.trim() : PLACEHOLDER_IMAGE))
-    .pipe(z.string().url()),
-  affiliate_url: z.string().url(),
-  description: z.string().max(2000).default(""),
-  rating: z.number().min(0).max(5).default(4.5),
-  reviews_count: z.number().int().min(0).default(0),
-  is_trending: z.boolean().default(false),
-  is_new_arrival: z.boolean().default(false),
-  is_deal: z.boolean().default(false),
-});
-
 export const adminUpsertProduct = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: unknown) => productInput.parse(input))
+  .inputValidator((input: unknown) => productImportSchema.parse(input))
   .handler(async ({ data, context }) => {
     await assertAdmin({ supabase: context.supabase as never, userId: context.userId });
-    const { error } = await context.supabase.from("products").upsert(data, { onConflict: "slug" });
+    const product = prepareProductImport(data);
+    const { error } = await context.supabase.from("products").upsert(product as never, { onConflict: "slug" });
     if (error) throw new Error(error.message);
     return { ok: true };
   });
@@ -214,20 +187,104 @@ export const adminDeleteProduct = createServerFn({ method: "POST" })
 
 export const adminBulkImport = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: unknown) => z.object({ rows: z.array(productInput).max(5000) }).parse(input))
+  .inputValidator((input: unknown) => z.object({ rows: z.array(productImportSchema).max(5000) }).parse(input))
   .handler(async ({ data, context }) => {
     await assertAdmin({ supabase: context.supabase as never, userId: context.userId });
     const chunkSize = 500;
+    let saved = 0;
     let inserted = 0;
-    for (let i = 0; i < data.rows.length; i += chunkSize) {
-      // Freshly imported rows are queued for automatic enrichment from their affiliate URL.
-      const chunk = data.rows.slice(i, i + chunkSize).map((r) => ({ ...r, enrich_status: "pending" }));
-      const { error } = await context.supabase.from("products").upsert(chunk as never, { onConflict: "slug" });
+    let updated = 0;
+    let skipped = 0;
+    let failed = 0;
+    let pending = 0;
+    const errors: string[] = [];
+    const prepared: ReturnType<typeof prepareProductImport>[] = [];
+    const seenAsins = new Set<string>();
 
-      if (error) throw new Error(`Row ${i}: ${error.message}`);
-      inserted += chunk.length;
+    for (const [index, input] of data.rows.entries()) {
+      try {
+        const row = prepareProductImport(input);
+        const asin = row.source === "Amazon" ? row.sku : undefined;
+        if (typeof asin === "string" && seenAsins.has(asin)) {
+          skipped += 1;
+          errors.push(`Row ${index + 1}: duplicate ASIN in this import; only the first row was kept.`);
+          continue;
+        }
+        if (typeof asin === "string") seenAsins.add(asin);
+        prepared.push(row);
+      } catch (error) {
+        failed += 1;
+        errors.push(`Row ${index + 1}: ${(error as Error).message}`);
+      }
     }
-    return { ok: true, inserted };
+
+    for (let offset = 0; offset < prepared.length; offset += chunkSize) {
+      const chunk = prepared.slice(offset, offset + chunkSize);
+      const slugs = chunk.map((row) => row.slug);
+      const asins = chunk
+        .map((row) => (row.source === "Amazon" ? row.sku : undefined))
+        .filter((asin): asin is string => typeof asin === "string");
+      const { data: existingBySlug, error: slugLookupError } = await context.supabase
+        .from("products")
+        .select("slug")
+        .in("slug", slugs);
+      if (slugLookupError) {
+        failed += chunk.length;
+        errors.push(`Rows ${offset + 1}-${offset + chunk.length}: could not verify existing products: ${slugLookupError.message}`);
+        continue;
+      }
+      const existingSlugs = new Set((existingBySlug ?? []).map((row) => row.slug));
+
+      let existingAsins = new Set<string>();
+      if (asins.length) {
+        const { data: existingByAsin, error: asinLookupError } = await context.supabase
+          .from("products")
+          .select("sku")
+          .in("sku", asins);
+        if (asinLookupError) {
+          failed += chunk.length;
+          errors.push(`Rows ${offset + 1}-${offset + chunk.length}: could not verify Amazon ASINs: ${asinLookupError.message}`);
+          continue;
+        }
+        existingAsins = new Set(
+          (existingByAsin ?? []).map((row) => row.sku).filter((sku): sku is string => typeof sku === "string"),
+        );
+      }
+
+      const candidates = chunk.filter((row, index) => {
+        if (row.source !== "Amazon") return true;
+        const asin = asins.find((value) => value === row.sku);
+        if (!asin || (!existingAsins.has(asin) && !existingSlugs.has(row.slug))) return true;
+        skipped += 1;
+        errors.push(`Row ${offset + index + 1}: ASIN ${asin} already exists; the existing product and affiliate link were left unchanged.`);
+        return false;
+      });
+      if (candidates.length === 0) continue;
+
+      const { data: savedRows, error } = await context.supabase
+        .from("products")
+        .upsert(candidates as never, { onConflict: "slug" })
+        .select("slug");
+      if (error) {
+        failed += candidates.length;
+        errors.push(`Rows ${offset + 1}-${offset + candidates.length}: ${error.message}`);
+        continue;
+      }
+
+      const confirmedSlugs = new Set((savedRows ?? []).map((row) => row.slug));
+      for (const row of candidates) {
+        if (!confirmedSlugs.has(row.slug)) {
+          failed += 1;
+          errors.push(`Row ${offset + 1}: the database did not confirm that ${row.slug} was saved.`);
+          continue;
+        }
+        saved += 1;
+        if (existingSlugs.has(row.slug)) updated += 1;
+        else inserted += 1;
+        if (row.enrich_status === "pending") pending += 1;
+      }
+    }
+    return { requested: data.rows.length, saved, inserted, updated, skipped, failed, pending, errors };
   });
 
 export const adminListProducts = createServerFn({ method: "GET" })

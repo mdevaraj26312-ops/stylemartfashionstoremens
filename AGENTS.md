@@ -10,3 +10,4 @@
 <!-- LOVABLE:END -->
 
 - Scope the homepage redesign through the `modern-home` theme and the SiteLayout presentation option; shared catalog, admin and other pages retain their existing behavior and styling.
+- Keep Amazon India ASIN parsing, CSV validation, and server-side import normalization in a shared client-safe utility so admin inputs and persistence enforce the same rules.
